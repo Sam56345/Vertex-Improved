@@ -223,11 +223,13 @@ local function tween_teleport(TargetFrame, Time, SlowDown, fullywait, coin)
                 task.wait()
                 CoinAttribute(coin, true)
             until not CoinAttribute(coin, true)
+               or not coin.Parent
                or TrackCoinBag()
                or not IsAlive(LocalPlayer, roles)
         end
 
         currentTween = nil
+        return move
     end
 end
 
@@ -326,7 +328,7 @@ end
 
 local function resetCharacter()
     pcall(function()
-    if Options.Mode:GetValue() == "Nearest" or (Options.ResetWhenFull and Options.ResetWhenFull:GetValue()) then 
+    if Options.Mode:GetValue() == "Nearest" or Options.Mode:GetValue() == "Run To Coin" or (Options.ResetWhenFull and Options.ResetWhenFull:GetValue()) then 
         LocalPlayer.Character.Humanoid.Health = 0
     else 
         local character = LocalPlayer.Character
@@ -356,6 +358,13 @@ end
 
 local AVOID_RADIUS = 15  -- Avoid Murderer: skip coins this close to the murderer (studs)
 
+-- Anti Bot Train follower detection
+local TAIL_RADIUS = 10    -- a player closer than this to you counts as tailing you
+local TAIL_TIME = 5       -- seconds a player must stay that close before you run
+local FAR_DISTANCE = 80   -- a "far away" coin is at least this far from you
+local tailSince = {}
+local shakeCoin = nil
+
 local function findCoin(humanoidRootPart, mode)
     local closestCoin = nil
     local minimum_distance = math.huge
@@ -368,13 +377,53 @@ local function findCoin(humanoidRootPart, mode)
     local murdererPosition = MurdererHumanoid and MurdererHumanoid.Position or nil
     local avoidOn = Options.AvoidMurderer and Options.AvoidMurderer:GetValue() and Murderer ~= LocalPlayer.Name
 
+    -- Anti Bot Train: positions of every other living player
+    local playerPositions
+    local tailing = false
+    local eligible = {}
+    if Options.AntiBotTrain and Options.AntiBotTrain:GetValue() then
+        playerPositions = {}
+        local now = os.clock()
+        local seenNow = {}
+        for _, pl in ipairs(game.Players:GetPlayers()) do
+            if pl ~= LocalPlayer and IsAlive(pl, roles) then
+                local r = pl.Character and pl.Character:FindFirstChild("HumanoidRootPart")
+                if r then
+                    table.insert(playerPositions, r.Position)
+                    if (r.Position - humanoidRootPart.Position).Magnitude < TAIL_RADIUS then
+                        tailSince[pl] = tailSince[pl] or now
+                        seenNow[pl] = true
+                        if now - tailSince[pl] > TAIL_TIME then tailing = true end
+                    end
+                end
+            end
+        end
+        for pl in pairs(tailSince) do
+            if not seenNow[pl] then tailSince[pl] = nil end
+        end
+    else
+        table.clear(tailSince)
+        shakeCoin = nil
+    end
+
     for _, v in pairs(TargetModel("CoinContainer"):GetChildren()) do
         if CoinAttribute(v, true) and v.Name == "Coin_Server" and v:FindFirstChild("TouchInterest") and IsAlive(LocalPlayer, roles) then
             local partPosition = v.CoinVisual.Position
             local distance = (humanoidRootPart.Position - partPosition).Magnitude
 
-            if murdererPosition and not (avoidOn and (partPosition - murdererPosition).Magnitude < AVOID_RADIUS) then
+            local crowded = false
+            if playerPositions then
+                for _, pos in ipairs(playerPositions) do
+                    if (partPosition - pos).Magnitude < AVOID_RADIUS then
+                        crowded = true
+                        break
+                    end
+                end
+            end
+
+            if murdererPosition and not crowded and not (avoidOn and (partPosition - murdererPosition).Magnitude < AVOID_RADIUS) then
                 local murdererDistance = (partPosition - murdererPosition).Magnitude
+                table.insert(eligible, v)
 
                 if murdererDistance >= 25 then
                     table.insert(farCoins, v)
@@ -390,6 +439,31 @@ local function findCoin(humanoidRootPart, mode)
                 end
             end
         end
+    end
+
+    -- Anti Bot Train: if someone has been right next to you too long, run to a random far away coin
+    if playerPositions then
+        if shakeCoin and not table.find(eligible, shakeCoin) then
+            shakeCoin = nil
+        end
+        if not shakeCoin and tailing and #eligible > 0 then
+            local far = {}
+            for _, c in ipairs(eligible) do
+                if (c.CoinVisual.Position - humanoidRootPart.Position).Magnitude > FAR_DISTANCE then
+                    table.insert(far, c)
+                end
+            end
+            if #far == 0 then
+                table.sort(eligible, function(a, b)
+                    return (a.CoinVisual.Position - humanoidRootPart.Position).Magnitude
+                        > (b.CoinVisual.Position - humanoidRootPart.Position).Magnitude
+                end)
+                for i = 1, math.min(3, #eligible) do far[i] = eligible[i] end
+            end
+            shakeCoin = far[math.random(1, #far)]
+            table.clear(tailSince)
+        end
+        if shakeCoin then return shakeCoin end
     end
 
     if mode == "closest" then
@@ -456,20 +530,30 @@ local function undergroundCollect(targetCoin, root)
     local pickup = CFrame.new(p.X, p.Y - UG_PICKUP, p.Z) * UG_TILT
 
     local function stillCoin()
-        return targetCoin.Parent ~= nil and targetCoin.Name == "Coin_Server" and targetCoin:GetAttribute("Collected") ~= true
+        return targetCoin.Parent ~= nil and targetCoin.Name == "Coin_Server"
+            and targetCoin:GetAttribute("Collected") ~= true and targetCoin:FindFirstChild("TouchInterest") ~= nil
     end
 
     -- travel to the spot under the coin and actually wait until we are there
     if (root.Position - p).Magnitude > 200 then
         root.CFrame = below
-        task.wait(2)
+        local t2 = os.clock()
+        repeat task.wait(0.1)
+        until os.clock() - t2 >= 2 or not stillCoin() or not IsAlive(LocalPlayer, roles)
+        if not stillCoin() then return end
     else
-        tween_teleport(below, speed, false)
+        local tw = tween_teleport(below, speed, false)
         local t = os.clock()
         repeat task.wait()
         until (root.Position - below.Position).Magnitude < 1.5
             or os.clock() - t > 6
             or not IsAlive(LocalPlayer, roles)
+            or not stillCoin()
+        if not stillCoin() then
+            -- someone else got it while we were flying there: drop it and let the farm pick a new coin
+            if tw then tw:Cancel() end
+            return
+        end
     end
 
     -- give the enlarged hitbox a moment to pick it up from underneath
@@ -494,13 +578,170 @@ local function undergroundCollect(targetCoin, root)
     end
 end
 
+-- Run To Coin (farm mode): walk on the ground, no flying
+local function runOn()
+    local ok, mode = pcall(function() return Options.Mode:GetValue() end)
+    return ok and mode == "Run To Coin"
+end
+
+local runModeWasOn = false
+
+-- turn a switch off from code (the library may expose it as SetValue or UpdateState)
+local function forceOff(opt)
+    if opt and opt:GetValue() then
+        pcall(function() opt:SetValue(false) end)
+        if opt:GetValue() then pcall(function() opt:UpdateState(false) end) end
+    end
+end
+
+-- Noclip for the map, not for you: walls and objects around you stop colliding, the ground you stand on stays solid.
+local RUN_STEP = 1.6      -- anything this much above your feet or less stays solid (curbs, small steps)
+local RUN_RADIUS = 12     -- only parts this close to you are touched
+local runOrig = {}        -- part -> its original CanCollide, restored when the mode stops
+local runTarget = nil     -- the coin currently being run to
+local runParams = OverlapParams.new()
+local runRay = RaycastParams.new()
+
+local function partTop(part)
+    local cf, sz = part.CFrame, part.Size
+    return cf.Position.Y + (math.abs(cf.RightVector.Y) * sz.X + math.abs(cf.UpVector.Y) * sz.Y + math.abs(cf.LookVector.Y) * sz.Z) / 2
+end
+
+local function runMapNoclip()
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum then return end
+
+    local half = hum.HipHeight + root.Size.Y / 2
+    local feetY = root.Position.Y - half
+    local refY = feetY
+    local descending = false
+
+    -- coin well below you: lower the "solid" line so you can drop down to it
+    if runTarget and runTarget.Parent and runTarget:FindFirstChild("CoinVisual") then
+        local coinFloor = runTarget.CoinVisual.Position.Y - 3
+        if coinFloor < feetY - RUN_STEP then
+            refY = coinFloor
+            descending = true
+        end
+    end
+
+    runParams.FilterType = Enum.RaycastFilterType.Exclude
+    runParams.FilterDescendantsInstances = {char}
+
+    -- the surface directly under you always stays solid (ramps, thin floors) unless you are dropping down
+    local groundPart
+    if not descending then
+        runRay.FilterType = Enum.RaycastFilterType.Exclude
+        runRay.FilterDescendantsInstances = {char}
+        local hit = workspace:Raycast(root.Position, Vector3.new(0, -(half + 4), 0), runRay)
+        groundPart = hit and hit.Instance
+    end
+
+    for _, part in ipairs(workspace:GetPartBoundsInRadius(root.Position, RUN_RADIUS, runParams)) do
+        if not part:IsA("Terrain") then
+            local orig = runOrig[part]
+            if orig == nil then
+                orig = part.CanCollide
+                runOrig[part] = orig
+            end
+            if orig then
+                local model = part:FindFirstAncestorOfClass("Model")
+                if not (model and model:FindFirstChildOfClass("Humanoid")) then
+                    part.CanCollide = (part == groundPart) or partTop(part) <= refY + RUN_STEP
+                end
+            end
+        end
+    end
+end
+
+local function restoreRunCollisions()
+    runTarget = nil
+    for part, orig in pairs(runOrig) do
+        if part.Parent then part.CanCollide = orig end
+    end
+    table.clear(runOrig)
+end
+
+local function runToCoin(targetCoin, root)
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+
+    pcall(DestroyBody)
+    surfaceCharacter()   -- stands you up if you were tilted underground
+
+    local function coinValid()
+        return targetCoin.Parent ~= nil and targetCoin.Name == "Coin_Server"
+            and targetCoin:GetAttribute("Collected") ~= true and targetCoin:FindFirstChild("TouchInterest") ~= nil
+    end
+    local function alive()
+        return hum.Health > 0 and IsAlive(LocalPlayer, roles)
+    end
+    local function runSpeed()
+        return (Options.FarmSpeed and Options.FarmSpeed:GetValue()) or 21
+    end
+
+    local target = targetCoin.CoinVisual.Position
+    runTarget = targetCoin
+
+    local started = os.clock()
+    local lastPos, lastCheck, stuck, lastJump = root.Position, os.clock(), 0, 0
+    local done = false
+
+    while os.clock() - started < 25 do
+        task.wait(0.05)
+        if not coinValid() or not alive() then done = true break end
+
+        hum.WalkSpeed = runSpeed()
+        hum:MoveTo(target)
+
+        -- coin above you: infinite jump up to it instead of walking up stairs
+        if target.Y > root.Position.Y + 2.5 and os.clock() - lastJump > 0.2 then
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            lastJump = os.clock()
+        end
+
+        -- close enough: give the touch a moment to register
+        if (root.Position - target).Magnitude < 2.5 then
+            local g = os.clock()
+            repeat task.wait(0.05) until not coinValid() or os.clock() - g > 0.6
+            done = true
+            break
+        end
+
+        if os.clock() - lastCheck >= 1 then
+            if (root.Position - lastPos).Magnitude < 1 then
+                stuck += 1
+                hum.Jump = true
+                if stuck >= 4 then break end
+            else
+                stuck = 0
+            end
+            lastPos, lastCheck = root.Position, os.clock()
+        end
+    end
+
+    runTarget = nil
+    -- never stall on a coin we cannot reach or that will not register, mark it and move on
+    if coinValid() then
+        targetCoin.Name = "vertex_collected"
+    end
+end
+
 local function teleportToCoin(targetCoin, humanoidRootPart)
     local targetPosition = targetCoin.CoinVisual.Position
     local distanceToTarget = (humanoidRootPart.Position - targetPosition).Magnitude
 
-    speed = 21
+    speed = (Options.FarmSpeed and Options.FarmSpeed:GetValue()) or 21
 
     if not TrackCoinBag() and CoinAttribute(targetCoin, true) then
+        if runOn() then
+            runToCoin(targetCoin, humanoidRootPart)
+            return
+        end
+
         if undergroundOn() then
             undergroundCollect(targetCoin, humanoidRootPart)
             return
@@ -514,7 +755,7 @@ local function teleportToCoin(targetCoin, humanoidRootPart)
                 wait(2)
                 tween_teleport(targetCFrame * CFrame.new(0, 1.5, 0), distanceToTarget > 200 and speed or speed, false)
             else 
-            tween_teleport(targetCFrame * CFrame.new(0, 1.5, 0), 20, true, true, targetCoin)
+            tween_teleport(targetCFrame * CFrame.new(0, 1.5, 0), speed, true, true, targetCoin)
             end
         else
             if distanceToTarget > 200 then 
@@ -549,7 +790,7 @@ local function AutoFarm()
 
         if Options.AutoFarm:GetValue() and IsAlive(LocalPlayer, roles) then 
             local targetCoin
-            if Options.Mode:GetValue() == "Nearest" or Options.Mode:GetValue() == "Nearest + XP Farm" then 
+            if Options.Mode:GetValue() == "Nearest" or Options.Mode:GetValue() == "Nearest + XP Farm" or runOn() then 
                 targetCoin = findCoin(humanoidRootPart, "closest")
             else
                 targetCoin = findCoin(humanoidRootPart, "random")
@@ -560,7 +801,7 @@ local function AutoFarm()
                 if not humanoidRootPart then return end 
 
                 if lastTeleportedCoin ~= targetCoin then
-                    BodyVelocity()
+                    if not runOn() then BodyVelocity() end
                     teleportToCoin(targetCoin, humanoidRootPart)
                     lastTeleportedCoin = targetCoin  
                 end
@@ -661,6 +902,10 @@ local function DestroyHighlights()
 end
 
 local function NoclipLoop()
+    if runOn() then
+        runMapNoclip()
+        return
+    end
     if LocalPlayer.Character ~= nil then
         for _, child in pairs(LocalPlayer.Character:GetDescendants()) do
             if child:IsA("BasePart") and child.CanCollide == true and IsAlive(LocalPlayer, roles) then
@@ -680,20 +925,45 @@ local AutoFarm = shared.AutoFarm:Toggle("AutoFarm", "Auto Farm", function(value)
     Noclipping:Disconnect()
     DestroyBody() 
     surfaceCharacter()
+    if runOn() then
+        restoreRunCollisions()
+        setCharacterAttributes(16)
+    end
+end)
+
+shared.AutoFarm:Slider("FarmSpeed", "Farm Speed", 10, 100, 21, "Percent", function(value)
 end)
 
 local Dropdown = shared.AutoFarm:Dropdown({
 	Name = "Farm Mode",
 	Multi = false,
 	Required = true,
-	Options = {"Nearest + XP Farm", "Nearest", "Randomize"},
+	Options = {"Nearest + XP Farm", "Nearest", "Randomize", "Run To Coin"},
 	Default = 2,
 	Callback = function(Value)
         DestroyBody() 
+        pcall(function()
+            local selected = (type(Value) == "string" and Value) or Options.Mode:GetValue()
+            if selected == "Run To Coin" then
+                runModeWasOn = true
+                forceOff(Options.UndergroundFarm)
+                surfaceCharacter()
+                Window:Notify({Title = 'Notification', Description = 'Runs on the ground and jumps up to coins above you. Farm Speed sets your run speed. Underground Farm is disabled in this mode.', Duration = 7})
+            elseif runModeWasOn then
+                runModeWasOn = false
+                restoreRunCollisions()
+                setCharacterAttributes(16)
+            end
+        end)
 	end,
 }, "Mode")
 
 shared.AutoFarm:Toggle("UndergroundFarm", "Underground Farm", function(value)
+    if value and runOn() then
+        forceOff(Options.UndergroundFarm)
+        Window:Notify({Title = 'Notification', Description = 'Underground Farm does not work with the Run To Coin mode.', Duration = 5})
+        return
+    end
     if not value then
         surfaceCharacter()
     end
@@ -705,10 +975,16 @@ shared.AutoFarm:Toggle("AvoidMurderer", "Avoid Murderer", function(value)
     end
 end)
 
+shared.AutoFarm:Toggle("AntiBotTrain", "Anti Bot Train", function(value)
+    if value then
+        Window:Notify({Title = 'Notification', Description = 'Avoids following large clusters of other bot farmers.', Duration = 6})
+    end
+end)
+
 shared.AutoFarm:Toggle("CoinStats", "Show Coin Stats", function(value)
     if coinGui then coinGui.Enabled = value end
     if value then
-        Window:Notify({Title = 'Notification', Description = 'Red number shows your total coins, white number shows coins collected this session.', Duration = 6})
+        Window:Notify({Title = 'Notification', Description = 'Red number shows your snow tokens, white number shows coins collected this session.', Duration = 6})
     end
 end)
 
@@ -1471,7 +1747,7 @@ local function makeCounter(y, textSize)
     return label
 end
 
-local invLabel = makeCounter(12, 44)      -- total coins in your inventory
+local invLabel = makeCounter(12, 44)      -- snow tokens
 local sessionLabel = makeCounter(66, 34)  -- coins collected since you executed the script
 invLabel.Text = "?"
 invLabel.TextColor3 = Color3.fromRGB(255, 0, 0)
@@ -1487,24 +1763,53 @@ local function readNumber(text)
     return nil
 end
 
--- Your saved coin balance lives in your profile data: Materials.Owned.Coins
+-- Red number: snow tokens (Christmas event currency), read from your profile data
 local ProfileRemote
-local function fetchInventoryCoins()
+local snowReported = false
+
+local function findSnowTokens(data)
+    local owned = data.Materials and data.Materials.Owned
+    if type(owned) == "table" then
+        for k, v in pairs(owned) do
+            if tostring(k):lower():find("snow", 1, true) and tonumber(v) then
+                return tonumber(v), "Materials.Owned." .. tostring(k)
+            end
+        end
+    end
+    for k, v in pairs(data) do
+        local key = tostring(k):lower()
+        if type(v) == "table" and (key:find("christmas", 1, true) or key:find("xmas", 1, true)
+            or key:find("winter", 1, true) or key:find("snow", 1, true)) then
+            for k2, v2 in pairs(v) do
+                local k2s = tostring(k2):lower()
+                if tonumber(v2) and (k2s:find("snow", 1, true) or k2s:find("token", 1, true)) then
+                    return tonumber(v2), tostring(k) .. "." .. tostring(k2)
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function fetchSnowTokens()
     ProfileRemote = ProfileRemote or ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Inventory"):WaitForChild("GetProfileData")
     local data = ProfileRemote:InvokeServer(LocalPlayer.Name)
     if type(data) ~= "table" then return nil end
-    local owned = data.Materials and data.Materials.Owned
-    return tonumber(owned and owned.Coins) or 0
+    return findSnowTokens(data)
 end
 
 task.spawn(function()
     while shared.VertexLoaded == true do
-        local ok, coins
+        local ok, tokens, path
         if coinGui.Enabled then
-            ok, coins = pcall(fetchInventoryCoins)
+            ok, tokens, path = pcall(fetchSnowTokens)
         end
-        if ok and coins then
-            invLabel.Text = fmt(coins)
+        if ok and tokens then
+            invLabel.Text = fmt(tokens)
+            if not snowReported then
+                snowReported = true
+                warn("[Vertex] snow tokens read from profile data:", path)
+            end
         end
         task.wait(15)
     end
@@ -1527,6 +1832,9 @@ local function resetWhenFull()
     task.delay(5, function() fullResetBusy = false end)
 end
 
+local QE_HEIGHT = 14    -- studs above the murderer you float when taking a shot
+local QE_RETREAT = 60   -- studs away you teleport to after each shot so you can't be stabbed
+
 local function quickEndRound()
     if quickEndBusy then return end
     quickEndBusy = true
@@ -1534,30 +1842,46 @@ local function quickEndRound()
         local started = os.clock()
         while Options.QuickEndRound:GetValue() and os.clock() - started < 15 and IsAlive(LocalPlayer, roles) do
             if Sheriff == LocalPlayer.Name and Murderer and Murderer ~= LocalPlayer.Name then
-                -- sheriff: blatant shot at the murderer
+                -- sheriff: float above the murderer, shoot, retreat out of stab range, come back when the gun is ready
                 local m = game.Players:FindFirstChild(Murderer)
                 if not m or not IsAlive(m, roles) then break end
-                pcall(function()
-                    local mRoot = m.Character and m.Character:FindFirstChild("HumanoidRootPart")
-                    local myChar = LocalPlayer.Character
-                    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-                    if mRoot and myRoot then
-                        DestroyBody()
+                local mRoot = m.Character and m.Character:FindFirstChild("HumanoidRootPart")
+                local myChar = LocalPlayer.Character
+                local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+                if mRoot and myRoot then
+                    pcall(function()
                         setUgHitbox(myRoot, false)
                         local myHum = myChar:FindFirstChildOfClass("Humanoid")
                         if myHum then myHum.PlatformStand = false end
                         if currentTween then currentTween:Cancel() end
-                        myRoot.AssemblyLinearVelocity = Vector3.zero
-                        myRoot.AssemblyAngularVelocity = Vector3.zero
-                        local pos = mRoot.Position - mRoot.CFrame.LookVector * 6
-                        myRoot.CFrame = CFrame.lookAt(pos, mRoot.Position)
-                    end
-                end)
-                forceBlatant = true
-                pcall(function()
-                    Equip("Gun")
-                    ShootMurderer()
-                end)
+                        BodyVelocity()   -- holds you in the air wherever you are teleported
+                        Equip("Gun")
+                    end)
+
+                    -- 1. above the murderer, take the shot
+                    myRoot.AssemblyLinearVelocity = Vector3.zero
+                    myRoot.AssemblyAngularVelocity = Vector3.zero
+                    myRoot.CFrame = CFrame.new(mRoot.Position + Vector3.new(0, QE_HEIGHT, 0))
+                    task.wait(0.15)
+                    forceBlatant = true
+                    pcall(ShootMurderer)
+                    task.wait(0.1)
+
+                    -- 2. straight out of reach
+                    local ang = math.random() * math.pi * 2
+                    myRoot.CFrame = CFrame.new(mRoot.Position + Vector3.new(math.cos(ang) * QE_RETREAT, QE_HEIGHT, math.sin(ang) * QE_RETREAT))
+
+                    -- 3. wait until the gun can fire again
+                    local t1 = os.clock()
+                    repeat
+                        task.wait(0.1)
+                        local gun = myChar:FindFirstChild("Gun") or LocalPlayer.Backpack:FindFirstChild("Gun")
+                        local rl = gun and gun:FindFirstChild("Handle") and gun.Handle:FindFirstChild("Reload")
+                    until not (rl and rl.Playing)
+                        or os.clock() - t1 > 4
+                        or not IsAlive(m, roles)
+                        or not Options.QuickEndRound:GetValue()
+                end
             elseif Murderer == LocalPlayer.Name then
                 -- murderer: kill everyone
                 local anyone = false
@@ -1572,6 +1896,7 @@ local function quickEndRound()
             task.wait(0.1)
         end
         forceBlatant = false
+        pcall(DestroyBody)
         quickEndBusy = false
     end)
 end
