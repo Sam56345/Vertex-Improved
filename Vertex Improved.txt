@@ -1,6 +1,17 @@
 if not game:IsLoaded() then 
     game.Loaded:Wait()
 end
+
+-- makes the script run on its own (the original loader normally defines this)
+if not getgenv().Services then
+    getgenv().Services = setmetatable({}, {
+        __index = function(self, index)
+            local service = game:GetService(index)
+            self[index] = service
+            return service
+        end
+    })
+end
 shared.VertexLoaded = true 
 local module = loadstring(game:HttpGet("https://raw.smokingscripts.org/module"))()
 local vertex = loadstring(game:HttpGet("https://raw.smokingscripts.org/Library"))()
@@ -495,6 +506,11 @@ local function undergroundOn()
     return Options.UndergroundFarm and Options.UndergroundFarm:GetValue() or false
 end
 
+local function isLyingUnderground()
+    local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    return root ~= nil and root.CFrame.UpVector.Y < 0.5
+end
+
 local ugOrigSize
 local function setUgHitbox(root, on)
     if on then
@@ -778,7 +794,10 @@ local function AutoFarm()
         local humanoidRootPart = character:FindFirstChild("HumanoidRootPart")
         
         if not Murderer then 
-            DestroyBody() 
+            -- before roles are handed out: keep the underground hold, otherwise you fall out of the map
+            if not (undergroundOn() and isLyingUnderground()) then
+                DestroyBody() 
+            end
             return
         end
 
@@ -908,7 +927,7 @@ local function NoclipLoop()
     end
     if LocalPlayer.Character ~= nil then
         for _, child in pairs(LocalPlayer.Character:GetDescendants()) do
-            if child:IsA("BasePart") and child.CanCollide == true and IsAlive(LocalPlayer, roles) then
+            if child:IsA("BasePart") and child.CanCollide == true and (IsAlive(LocalPlayer, roles) or isLyingUnderground()) then
                 child.CanCollide = false
             end
         end
@@ -948,7 +967,7 @@ local Dropdown = shared.AutoFarm:Dropdown({
                 runModeWasOn = true
                 forceOff(Options.UndergroundFarm)
                 surfaceCharacter()
-                Window:Notify({Title = 'Notification', Description = 'Runs on the ground and jumps up to coins above you. Farm Speed sets your run speed. Underground Farm is disabled in this mode.', Duration = 7})
+                Window:Notify({Title = 'Notification', Description = 'Runs on the ground and jumps up to coins above you. Farm Speed sets your run speed. Underground Farm is disabled in this mode.', Duration = 14})
             elseif runModeWasOn then
                 runModeWasOn = false
                 restoreRunCollisions()
@@ -961,7 +980,7 @@ local Dropdown = shared.AutoFarm:Dropdown({
 shared.AutoFarm:Toggle("UndergroundFarm", "Underground Farm", function(value)
     if value and runOn() then
         forceOff(Options.UndergroundFarm)
-        Window:Notify({Title = 'Notification', Description = 'Underground Farm does not work with the Run To Coin mode.', Duration = 5})
+        Window:Notify({Title = 'Notification', Description = 'Underground Farm does not work with the Run To Coin mode.', Duration = 10})
         return
     end
     if not value then
@@ -971,29 +990,32 @@ end)
 
 shared.AutoFarm:Toggle("AvoidMurderer", "Avoid Murderer", function(value)
     if value then
-        Window:Notify({Title = 'Notification', Description = 'Does not target coins in a 15 stud radius of the murderer.', Duration = 6})
+        Window:Notify({Title = 'Notification', Description = 'Does not target coins in a 15 stud radius of the murderer.', Duration = 12})
     end
 end)
 
 shared.AutoFarm:Toggle("AntiBotTrain", "Anti Bot Train", function(value)
     if value then
-        Window:Notify({Title = 'Notification', Description = 'Avoids following large clusters of other bot farmers.', Duration = 6})
+        Window:Notify({Title = 'Notification', Description = 'Avoids following large clusters of other bot farmers.', Duration = 12})
     end
 end)
 
 shared.AutoFarm:Toggle("CoinStats", "Show Coin Stats", function(value)
     if coinGui then coinGui.Enabled = value end
     if value then
-        Window:Notify({Title = 'Notification', Description = 'Red number shows your snow tokens, white number shows coins collected this session.', Duration = 6})
+        Window:Notify({Title = 'Notification', Description = 'Red number shows your snow tokens, white number shows coins collected this session.', Duration = 12})
     end
 end)
 
 shared.AutoFarm:Toggle("ResetWhenFull", "Reset When Full", function(value)
 end)
 
+shared.AutoFarm:Toggle("AutoEndSnowball", "Auto End Snowball Fight", function(value)
+end)
+
 shared.AutoFarm:Toggle("QuickEndRound", "Role Quick End Round", function(value)
     if value then
-        Window:Notify({Title = 'Notification', Description = 'When your coin bag is full and you have a role, your weapon will be used to instantly end the round.', Duration = 6})
+        Window:Notify({Title = 'Notification', Description = 'When your coin bag is full and you have a role, your weapon will be used to instantly end the round.', Duration = 12})
     end
 end)
 
@@ -1346,7 +1368,14 @@ function KillAll()
         Equip("Knife")
 
         for _, player in ipairs(game.Players:GetPlayers()) do
-            game:GetService("Players").LocalPlayer.Character.Knife.Events.HandleTouched:FireServer(workspace[player.Name].HumanoidRootPart)
+            if player ~= LocalPlayer then
+                pcall(function()
+                    local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+                    if root then
+                        game:GetService("Players").LocalPlayer.Character.Knife.Events.HandleTouched:FireServer(root)
+                    end
+                end)
+            end
         end
     end)
 end
@@ -1763,9 +1792,9 @@ local function readNumber(text)
     return nil
 end
 
--- Red number: snow tokens (Christmas event currency), read from your profile data
+-- Red number: snow tokens (Christmas event currency), read from your own profile data
 local ProfileRemote
-local snowReported = false
+local lastSnowInfo
 
 local function findSnowTokens(data)
     local owned = data.Materials and data.Materials.Owned
@@ -1791,24 +1820,57 @@ local function findSnowTokens(data)
     return nil
 end
 
+local function describeProfile(data)
+    local tables, owned = {}, {}
+    for k, v in pairs(data) do
+        if type(v) == "table" then tables[#tables + 1] = tostring(k) end
+    end
+    local o = data.Materials and data.Materials.Owned
+    if type(o) == "table" then
+        for k, v in pairs(o) do owned[#owned + 1] = tostring(k) .. "=" .. tostring(v) end
+    end
+    table.sort(tables)
+    table.sort(owned)
+    warn("[Vertex] profile tables: " .. table.concat(tables, ", "))
+    warn("[Vertex] Materials.Owned: " .. table.concat(owned, ", "))
+end
+
 local function fetchSnowTokens()
-    ProfileRemote = ProfileRemote or ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Inventory"):WaitForChild("GetProfileData")
+    if not ProfileRemote then
+        local remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
+        local inv = remotes and remotes:WaitForChild("Inventory", 10)
+        ProfileRemote = inv and inv:WaitForChild("GetProfileData", 10)
+    end
+    if not ProfileRemote then return nil, "profile remote not found" end
+
     local data = ProfileRemote:InvokeServer(LocalPlayer.Name)
-    if type(data) ~= "table" then return nil end
-    return findSnowTokens(data)
+    if type(data) ~= "table" then return nil, "profile call returned " .. typeof(data) end
+
+    local tokens, path = findSnowTokens(data)
+    if tokens then return tokens, path end
+    -- profile loaded but this account has no snow token entry yet: that is a real 0
+    return 0, "no snow token field found", data
 end
 
 task.spawn(function()
     while shared.VertexLoaded == true do
-        local ok, tokens, path
         if coinGui.Enabled then
-            ok, tokens, path = pcall(fetchSnowTokens)
-        end
-        if ok and tokens then
-            invLabel.Text = fmt(tokens)
-            if not snowReported then
-                snowReported = true
-                warn("[Vertex] snow tokens read from profile data:", path)
+            local ok, tokens, info, data = pcall(fetchSnowTokens)
+            if not ok then
+                if lastSnowInfo ~= "error" then
+                    lastSnowInfo = "error"
+                    warn("[Vertex] coin stats error: " .. tostring(tokens))
+                end
+            elseif tokens then
+                invLabel.Text = fmt(tokens)
+                if info ~= lastSnowInfo then
+                    lastSnowInfo = info
+                    warn("[Vertex] snow tokens = " .. tostring(tokens) .. " (" .. tostring(info) .. ")")
+                    if data then describeProfile(data) end
+                end
+            elseif info ~= lastSnowInfo then
+                lastSnowInfo = info
+                warn("[Vertex] coin stats: " .. tostring(info))
             end
         end
         task.wait(15)
@@ -1832,7 +1894,8 @@ local function resetWhenFull()
     task.delay(5, function() fullResetBusy = false end)
 end
 
-local QE_HEIGHT = 14    -- studs above the murderer you float when taking a shot
+local QE_SHOT_HEIGHT = 4      -- studs directly above the murderer when you take the shot
+local QE_RETREAT_HEIGHT = 14  -- how high you are after teleporting away
 local QE_RETREAT = 60   -- studs away you teleport to after each shot so you can't be stabbed
 
 local function quickEndRound()
@@ -1840,7 +1903,7 @@ local function quickEndRound()
     quickEndBusy = true
     task.spawn(function()
         local started = os.clock()
-        while Options.QuickEndRound:GetValue() and os.clock() - started < 15 and IsAlive(LocalPlayer, roles) do
+        while Options.QuickEndRound:GetValue() and os.clock() - started < 300 and IsAlive(LocalPlayer, roles) do
             if Sheriff == LocalPlayer.Name and Murderer and Murderer ~= LocalPlayer.Name then
                 -- sheriff: float above the murderer, shoot, retreat out of stab range, come back when the gun is ready
                 local m = game.Players:FindFirstChild(Murderer)
@@ -1861,7 +1924,7 @@ local function quickEndRound()
                     -- 1. above the murderer, take the shot
                     myRoot.AssemblyLinearVelocity = Vector3.zero
                     myRoot.AssemblyAngularVelocity = Vector3.zero
-                    myRoot.CFrame = CFrame.new(mRoot.Position + Vector3.new(0, QE_HEIGHT, 0))
+                    myRoot.CFrame = CFrame.new(mRoot.Position + Vector3.new(0, QE_SHOT_HEIGHT, 0))
                     task.wait(0.15)
                     forceBlatant = true
                     pcall(ShootMurderer)
@@ -1869,7 +1932,7 @@ local function quickEndRound()
 
                     -- 2. straight out of reach
                     local ang = math.random() * math.pi * 2
-                    myRoot.CFrame = CFrame.new(mRoot.Position + Vector3.new(math.cos(ang) * QE_RETREAT, QE_HEIGHT, math.sin(ang) * QE_RETREAT))
+                    myRoot.CFrame = CFrame.new(mRoot.Position + Vector3.new(math.cos(ang) * QE_RETREAT, QE_RETREAT_HEIGHT, math.sin(ang) * QE_RETREAT))
 
                     -- 3. wait until the gun can fire again
                     local t1 = os.clock()
@@ -1899,6 +1962,46 @@ local function quickEndRound()
         pcall(DestroyBody)
         quickEndBusy = false
     end)
+end
+
+-- Auto End Snowball Fight: LoadingMap("SnowballFight") fires when the snowball round is chosen, the knife is
+-- handed out at RoundStart, VictoryScreen fires when the round is over
+local snowballRun = 0
+
+local function startSnowballKill()
+    snowballRun += 1
+    local myRun = snowballRun
+    task.spawn(function()
+        local started = os.clock()
+        while snowballRun == myRun and Options.AutoEndSnowball:GetValue() and os.clock() - started < 240 do
+            local char = LocalPlayer.Character
+            if LocalPlayer.Backpack:FindFirstChild("Knife") or (char and char:FindFirstChild("Knife")) then
+                KillAll()   -- equips the knife and hits every other player
+            end
+            task.wait(0.1)
+        end
+    end)
+end
+
+do
+    local remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
+    local gameplay = remotes and remotes:WaitForChild("Gameplay", 10)
+    local loadingMap = gameplay and gameplay:FindFirstChild("LoadingMap")
+    local victoryScreen = gameplay and gameplay:FindFirstChild("VictoryScreen")
+
+    if loadingMap then
+        loadingMap.OnClientEvent:Connect(function(mode)
+            if Options.AutoEndSnowball and Options.AutoEndSnowball:GetValue()
+                and type(mode) == "string" and mode:lower():find("snowball", 1, true) then
+                startSnowballKill()
+            end
+        end)
+    end
+    if victoryScreen then
+        victoryScreen.OnClientEvent:Connect(function()
+            snowballRun += 1   -- stops the loop
+        end)
+    end
 end
 
 local CollectedCoins = CoinCollected.OnClientEvent:Connect(function(bagName, currentCoins, maxCoins)
@@ -2034,7 +2137,68 @@ shared.tabs.Main:Select(shared.Main)
 shared.tabs.Settings:InsertConfigSection("Left", Window)
 vertex:LoadConfig(game.PlaceId)
 
-Window:Notify({Title = 'Notification', Description = 'This is a modified version of the original Vertex MM2 script, new and advanced features are included. Full credits to the original creator.', Duration = 8})			
+Window:Notify({Title = 'Notification', Description = 'This is a modified version of the original Vertex MM2 script, new and advanced features are included. Full credits to the original creator.', Duration = 16})			
+
+-- Underground Farm: go underground the moment you land in the round map, before coins spawn or the round starts
+local UG_FLOOR_DEPTH = 3   -- studs under the floor you go on arrival
+local buriedThisRound = false
+
+local function inRoundMap(root)
+    local spawns = TargetModel("Spawns")
+    local map = spawns and spawns.Parent
+    if not map then return false end
+    local ok, cf, size = pcall(map.GetBoundingBox, map)
+    if not ok or not cf then return false end
+    local rel = cf:PointToObjectSpace(root.Position)
+    return math.abs(rel.X) <= size.X / 2 + 10 and math.abs(rel.Z) <= size.Z / 2 + 10 and math.abs(rel.Y) <= size.Y / 2 + 60
+end
+
+local function goUndergroundNow(root, hum, char)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {char}
+    local hit = workspace:Raycast(root.Position + Vector3.new(0, 3, 0), Vector3.new(0, -80, 0), params)
+    if not hit then return end   -- map floor not there yet, try again on the next tick
+    local floorY = hit.Position.Y
+
+    hum.PlatformStand = true
+    setUgHitbox(root, true)
+    BodyVelocity()
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+    root.CFrame = CFrame.new(root.Position.X, floorY - UG_FLOOR_DEPTH, root.Position.Z) * UG_TILT
+    buriedThisRound = true
+end
+
+LocalPlayer.CharacterAdded:Connect(function()
+    buriedThisRound = false
+end)
+
+task.spawn(function()
+    while shared.VertexLoaded == true do
+        task.wait(0.1)
+        pcall(function()
+            if not (Options.UndergroundFarm and Options.UndergroundFarm:GetValue()) then return end
+            if not Options.AutoFarm:GetValue() or runOn() or quickEndBusy then return end
+
+            local char = LocalPlayer.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if not root or not hum or hum.Health <= 0 then return end
+
+            local inMap = inRoundMap(root)
+            if not inMap then
+                buriedThisRound = false
+                -- left the map while still lying underground (round over): stand back up
+                if root.CFrame.UpVector.Y < 0.5 then surfaceCharacter() end
+            elseif not buriedThisRound and root.CFrame.UpVector.Y > 0.5 then
+                goUndergroundNow(root, hum, char)
+            elseif buriedThisRound and root.CFrame.UpVector.Y < 0.5 then
+                BodyVelocity()
+            end
+        end)
+    end
+end)
 
 local VOID_Y = workspace.FallenPartsDestroyHeight
 local MAX_Y = 5000
