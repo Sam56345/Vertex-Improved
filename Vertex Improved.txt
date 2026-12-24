@@ -39,6 +39,7 @@ local RunService = Services.RunService
 local Murderer, Sheriff = nil, nil
 local highlightedPlayers = {}
 local currentTween, lastTeleportedCoin = nil, nil
+local lastTeleportTime = 0
 local GunHook, speed = nil, nil
 local coinGui
 local forceBlatant = false
@@ -369,12 +370,36 @@ end
 
 local AVOID_RADIUS = 15  -- Avoid Murderer: skip coins this close to the murderer (studs)
 
--- Anti Bot Train follower detection
-local TAIL_RADIUS = 10    -- a player closer than this to you counts as tailing you
-local TAIL_TIME = 5       -- seconds a player must stay that close before you run
+-- Anti Bot Train
+local TAIL_RADIUS = 15    -- a player closer than this to you counts as tailing you
+local TAIL_TIME = 3       -- seconds a player must stay that close before you run
+local TAIL_GRACE = 1.5    -- a tailing player may step out of range this long without resetting the timer
 local FAR_DISTANCE = 80   -- a "far away" coin is at least this far from you
+local RACE_MARGIN = 8     -- only go for coins you reach at least this many studs before any other player
+local ABORT_MARGIN = 3    -- drop a coin mid-flight when a rival gets this much closer to it than you
 local tailSince = {}
+local tailLast = {}
+local lostCoins = {}      -- coins we lost a race for, skipped for a few seconds
 local shakeCoin = nil
+
+local function antiBotOn()
+    return (Options.AntiBotTrain and Options.AntiBotTrain:GetValue()) and true or false
+end
+
+-- true when another living player is clearly winning the race to this coin
+local function rivalAhead(coinPos, myRoot)
+    local mine = (myRoot.Position - coinPos).Magnitude
+    for _, pl in ipairs(game.Players:GetPlayers()) do
+        if pl ~= LocalPlayer and IsAlive(pl, roles) then
+            local r = pl.Character and pl.Character:FindFirstChild("HumanoidRootPart")
+            if r then
+                local theirs = (r.Position - coinPos).Magnitude
+                if theirs < 50 and theirs < mine - ABORT_MARGIN then return true end
+            end
+        end
+    end
+    return false
+end
 
 local function findCoin(humanoidRootPart, mode)
     local closestCoin = nil
@@ -392,10 +417,10 @@ local function findCoin(humanoidRootPart, mode)
     local playerPositions
     local tailing = false
     local eligible = {}
+    local contestedCoins = {}
     if Options.AntiBotTrain and Options.AntiBotTrain:GetValue() then
         playerPositions = {}
         local now = os.clock()
-        local seenNow = {}
         for _, pl in ipairs(game.Players:GetPlayers()) do
             if pl ~= LocalPlayer and IsAlive(pl, roles) then
                 local r = pl.Character and pl.Character:FindFirstChild("HumanoidRootPart")
@@ -403,17 +428,21 @@ local function findCoin(humanoidRootPart, mode)
                     table.insert(playerPositions, r.Position)
                     if (r.Position - humanoidRootPart.Position).Magnitude < TAIL_RADIUS then
                         tailSince[pl] = tailSince[pl] or now
-                        seenNow[pl] = true
+                        tailLast[pl] = now
                         if now - tailSince[pl] > TAIL_TIME then tailing = true end
                     end
                 end
             end
         end
         for pl in pairs(tailSince) do
-            if not seenNow[pl] then tailSince[pl] = nil end
+            if now - (tailLast[pl] or 0) > TAIL_GRACE then
+                tailSince[pl] = nil
+                tailLast[pl] = nil
+            end
         end
     else
         table.clear(tailSince)
+        table.clear(tailLast)
         shakeCoin = nil
     end
 
@@ -423,33 +452,45 @@ local function findCoin(humanoidRootPart, mode)
             local distance = (humanoidRootPart.Position - partPosition).Magnitude
 
             local crowded = false
+            local margin = math.huge   -- how many studs closer to the coin you are than the nearest rival
             if playerPositions then
                 for _, pos in ipairs(playerPositions) do
-                    if (partPosition - pos).Magnitude < AVOID_RADIUS then
-                        crowded = true
-                        break
+                    local d = (partPosition - pos).Magnitude
+                    if d < AVOID_RADIUS then crowded = true end
+                    margin = math.min(margin, d - distance)
+                end
+            end
+            local lost = (lostCoins[v] or 0) > os.clock()
+            local contested = playerPositions ~= nil and margin < RACE_MARGIN
+
+            if murdererPosition and not crowded and not lost and not (avoidOn and (partPosition - murdererPosition).Magnitude < AVOID_RADIUS) then
+                if contested then
+                    table.insert(contestedCoins, {coin = v, margin = margin})   -- only used if nothing else is left
+                else
+                    local murdererDistance = (partPosition - murdererPosition).Magnitude
+                    table.insert(eligible, v)
+
+                    if murdererDistance >= 25 then
+                        table.insert(farCoins, v)
+                    end
+
+                    if distance <= 50 then
+                        table.insert(validCoins, v)
+                    end
+
+                    if distance < minimum_distance then
+                        minimum_distance = distance
+                        closestCoin = v
                     end
                 end
             end
-
-            if murdererPosition and not crowded and not (avoidOn and (partPosition - murdererPosition).Magnitude < AVOID_RADIUS) then
-                local murdererDistance = (partPosition - murdererPosition).Magnitude
-                table.insert(eligible, v)
-
-                if murdererDistance >= 25 then
-                    table.insert(farCoins, v)
-                end
-
-                if distance <= 50 then
-                    table.insert(validCoins, v)
-                end
-
-                if distance < minimum_distance then
-                    minimum_distance = distance
-                    closestCoin = v
-                end
-            end
         end
+    end
+
+    -- Anti Bot Train: every coin is contested, take the one where you are least behind
+    if playerPositions and closestCoin == nil and #contestedCoins > 0 then
+        table.sort(contestedCoins, function(a, b) return a.margin > b.margin end)
+        return contestedCoins[1].coin
     end
 
     -- Anti Bot Train: if someone has been right next to you too long, run to a random far away coin
@@ -473,6 +514,7 @@ local function findCoin(humanoidRootPart, mode)
             end
             shakeCoin = far[math.random(1, #far)]
             table.clear(tailSince)
+            table.clear(tailLast)
         end
         if shakeCoin then return shakeCoin end
     end
@@ -560,13 +602,16 @@ local function undergroundCollect(targetCoin, root)
     else
         local tw = tween_teleport(below, speed, false)
         local t = os.clock()
+        local function raceLost() return antiBotOn() and rivalAhead(p, root) end
         repeat task.wait()
         until (root.Position - below.Position).Magnitude < 1.5
             or os.clock() - t > 6
             or not IsAlive(LocalPlayer, roles)
             or not stillCoin()
-        if not stillCoin() then
-            -- someone else got it while we were flying there: drop it and let the farm pick a new coin
+            or raceLost()
+        if not stillCoin() or raceLost() then
+            -- someone else got it, or is clearly winning the race: drop it and let the farm pick a new coin
+            if raceLost() then lostCoins[targetCoin] = os.clock() + 8 end
             if tw then tw:Cancel() end
             return
         end
@@ -611,6 +656,7 @@ local function forceOff(opt)
 end
 
 -- Noclip for the map, not for you: walls and objects around you stop colliding, the ground you stand on stays solid.
+local RUN_MAX_SPEED = 50   -- Run To Coin never goes faster than this, higher values got you kicked for invalid position
 local RUN_STEP = 1.6      -- anything this much above your feet or less stays solid (curbs, small steps)
 local RUN_RADIUS = 12     -- only parts this close to you are touched
 local runOrig = {}        -- part -> its original CanCollide, restored when the mode stops
@@ -696,7 +742,7 @@ local function runToCoin(targetCoin, root)
         return hum.Health > 0 and IsAlive(LocalPlayer, roles)
     end
     local function runSpeed()
-        return (Options.FarmSpeed and Options.FarmSpeed:GetValue()) or 21
+        return math.min((Options.FarmSpeed and Options.FarmSpeed:GetValue()) or 21, RUN_MAX_SPEED)
     end
 
     local target = targetCoin.CoinVisual.Position
@@ -705,10 +751,17 @@ local function runToCoin(targetCoin, root)
     local started = os.clock()
     local lastPos, lastCheck, stuck, lastJump = root.Position, os.clock(), 0, 0
     local done = false
+    local lostRace = false
 
     while os.clock() - started < 25 do
         task.wait(0.05)
         if not coinValid() or not alive() then done = true break end
+
+        if antiBotOn() and rivalAhead(target, root) then
+            lostCoins[targetCoin] = os.clock() + 8
+            lostRace = true
+            break
+        end
 
         hum.WalkSpeed = runSpeed()
         hum:MoveTo(target)
@@ -741,7 +794,7 @@ local function runToCoin(targetCoin, root)
 
     runTarget = nil
     -- never stall on a coin we cannot reach or that will not register, mark it and move on
-    if coinValid() then
+    if coinValid() and not lostRace then
         targetCoin.Name = "vertex_collected"
     end
 end
@@ -808,6 +861,17 @@ local function AutoFarm()
         end 
 
         if Options.AutoFarm:GetValue() and IsAlive(LocalPlayer, roles) then 
+            -- surface flying only: keep going to the current coin instead of switching target every frame
+            -- (switching restarts the tween each time and looks like slow, jolting movement)
+            local c = lastTeleportedCoin
+            if c and humanoidRootPart and not runOn() and not undergroundOn()
+                and c.Parent and c.Name == "Coin_Server" and c:GetAttribute("Collected") ~= true and c:FindFirstChild("TouchInterest") then
+                if os.clock() - lastTeleportTime < 6 and not (antiBotOn() and rivalAhead(c.CoinVisual.Position, humanoidRootPart)) then
+                    return
+                end
+                lostCoins[c] = os.clock() + 8   -- timed out or lost the race: skip it for a while
+            end
+
             local targetCoin
             if Options.Mode:GetValue() == "Nearest" or Options.Mode:GetValue() == "Nearest + XP Farm" or runOn() then 
                 targetCoin = findCoin(humanoidRootPart, "closest")
@@ -821,6 +885,7 @@ local function AutoFarm()
 
                 if lastTeleportedCoin ~= targetCoin then
                     if not runOn() then BodyVelocity() end
+                    lastTeleportTime = os.clock()
                     teleportToCoin(targetCoin, humanoidRootPart)
                     lastTeleportedCoin = targetCoin  
                 end
